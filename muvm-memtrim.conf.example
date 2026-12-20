@@ -1,0 +1,26 @@
+# muvm-memtrim settings
+# Copy to ~/.config/muvm-memtrim.conf and change what you need.
+# After changing, restart the service:
+#   systemctl --user restart muvm-memtrim
+
+# Smallest free block the guest reports back to the host:
+#   2 = 16 KiB, 3 = 32 KiB, 4 = 64 KiB, ... 9 = 2 MiB (kernel default)
+# Lower values return more memory but cause more reports.
+# With 16K pages on the host, values below 2 have no effect.
+ORDER=4
+
+# Drop the guest's file cache when the host runs low on memory (1 = on, 0 = off)
+TRIM=1
+
+# The host counts as "low" below this much available memory (MiB)
+MIN_AVAILABLE_MB=1500
+
+# Only trim if the guest holds at least this much file cache (MiB).
+# Below that, dropping it would free little and only slow the guest down.
+MIN_CACHE_MB=500
+
+# Minimum seconds between two automatic trims
+COOLDOWN=300
+
+# Seconds between checks in the background service
+INTERVAL=10

@@ -1,0 +1,11 @@
+[Unit]
+Description=Help muvm return unused guest memory to the host
+Documentation=https://github.com/Pixel-Lazel/muvm-memtrim
+
+[Service]
+ExecStart=%h/.local/bin/muvm-memtrim daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

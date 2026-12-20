@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+#
+# muvm-memtrim: help a running muvm VM give unused memory back to the host.
+#
+# What it does:
+#   - lowers the guest's page_reporting_order, so the guest also reports
+#     smaller free memory blocks (not only 2 MiB ones) back to the host
+#   - optionally drops the guest's file cache when the host runs low on memory
+#   - shows how much memory the VM takes on the host vs. what the guest uses
+#
+# Not affiliated with the Asahi Linux project.
+
+set -u
+
+# ---------------------------------------------------------------------------
+# Settings: defaults, overridable in ~/.config/muvm-memtrim.conf
+# ---------------------------------------------------------------------------
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/muvm-memtrim.conf"
+if [ -r "$CONFIG" ]; then
+    # shellcheck source=/dev/null
+    . "$CONFIG"
+fi
+
+ORDER="${ORDER:-4}"                        # 4 = report free blocks from 64 KiB up
+TRIM="${TRIM:-1}"                          # 1 = drop guest caches when host is low
+MIN_AVAILABLE_MB="${MIN_AVAILABLE_MB:-1500}"  # "low" = less than this much available
+MIN_CACHE_MB="${MIN_CACHE_MB:-500}"        # only trim if the guest caches at least this much
+COOLDOWN="${COOLDOWN:-300}"                # seconds between two automatic trims
+INTERVAL="${INTERVAL:-10}"                 # seconds between checks in daemon mode
+GUEST_TIMEOUT="${GUEST_TIMEOUT:-30}"       # max seconds to wait for the guest
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+die() { printf 'muvm-memtrim: %s\n' "$*" >&2; exit 1; }
+
+is_number() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
+for setting in ORDER TRIM MIN_AVAILABLE_MB MIN_CACHE_MB COOLDOWN INTERVAL GUEST_TIMEOUT; do
+    is_number "${!setting}" || die "$setting must be a whole number, got '${!setting}'"
+done
+[ "$ORDER" -le 10 ] || die "ORDER must be between 0 and 10, got $ORDER"
+
+MUVM="$(command -v muvm)" || die "muvm not found in PATH"
+
+# Print a value in kB from a /proc file, e.g. kb_field MemFree /proc/meminfo
+kb_field() { awk -v key="$1:" '$1 == key { print $2; exit }' "$2" 2>/dev/null; }
+
+# Format kB as GiB with two decimals
+gib() { awk -v kb="$1" 'BEGIN { printf "%.2f GiB", kb / 1048576 }'; }
+
+# ---------------------------------------------------------------------------
+# Talking to the host and the guest
+# ---------------------------------------------------------------------------
+
+# PID of the running VM. Every "muvm ..." call starts a muvm process, but the
+# VM itself is always the oldest one (-o), so short-lived clients are ignored.
+vm_pid() { pgrep -o -f "^${MUVM}( |\$)"; }
+
+# Is the VM with this PID still running?
+vm_alive() { [ -n "$1" ] && [ "$(vm_pid)" = "$1" ]; }
+
+# Memory the VM takes on the host: RAM + swap, in kB
+host_vm_kb() {
+    local rss swap
+    rss="$(kb_field VmRSS "/proc/$1/status")"
+    swap="$(kb_field VmSwap "/proc/$1/status")"
+    echo $(( ${rss:-0} + ${swap:-0} ))
+}
+
+host_available_kb() { kb_field MemAvailable /proc/meminfo; }
+
+# Run a command inside the VM, as the normal user or as root.
+# Important: only call these while the VM is running. If no VM is running,
+# muvm would start a new one.
+# muvm -i refuses to run when its input is /dev/null (as it is in a systemd
+# service), so it gets an empty pipe instead. Error messages from muvm are
+# passed through, so they show up in the terminal or in the journal.
+guest()      { true | timeout "$GUEST_TIMEOUT" "$MUVM" -i -- "$@"; }
+guest_root() { true | timeout "$GUEST_TIMEOUT" "$MUVM" -i --privileged -- "$@"; }
+
+ORDER_FILE=/sys/module/page_reporting/parameters/page_reporting_order
+
+# Set the reporting order in the guest and check that it worked
+set_order() {
+    local result
+    result="$(guest_root sh -c "echo $ORDER > $ORDER_FILE && cat $ORDER_FILE")"
+    [ "$(printf '%s' "$result" | tr -d '[:space:]')" = "$ORDER" ]
+}
+
+# Size of the guest's file cache in kB
+guest_cache_kb() { guest cat /proc/meminfo | awk '$1 == "Cached:" { print $2; exit }'; }
+
+# Drop the guest's file cache and compact its memory
+trim_guest() {
+    guest_root sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory' >/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+    local pid rss swap info total free cached order
+    pid="$(vm_pid)" || { echo "muvm is not running."; return 0; }
+
+    rss="$(kb_field VmRSS "/proc/$pid/status")"
+    swap="$(kb_field VmSwap "/proc/$pid/status")"
+    info="$(guest sh -c "cat /proc/meminfo; echo ORDER: \$(cat $ORDER_FILE)")"
+    total="$(printf '%s\n' "$info" | awk '$1 == "MemTotal:" { print $2 }')"
+    free="$(printf '%s\n' "$info" | awk '$1 == "MemFree:" { print $2 }')"
+    cached="$(printf '%s\n' "$info" | awk '$1 == "Cached:" { print $2 }')"
+    order="$(printf '%s\n' "$info" | awk '$1 == "ORDER:" { print $2 }')"
+
+    echo "VM process:      PID $pid"
+    echo "VM on host:      $(gib $(( ${rss:-0} + ${swap:-0} ))) (RAM $(gib "${rss:-0}"), swap $(gib "${swap:-0}"))"
+    if [ -n "$total" ] && [ -n "$free" ]; then
+        echo "Guest uses:      $(gib $(( total - free ))) of $(gib "$total")"
+        echo "Guest cache:     $(gib "${cached:-0}")"
+        echo "Difference:      $(gib $(( ${rss:-0} + ${swap:-0} - (total - free) ))) (includes ~0.3 GiB normal overhead)"
+    else
+        echo "Guest:           could not read guest memory"
+    fi
+    if [ -n "$order" ]; then
+        echo "Reporting order: $order (free blocks from $(( 4 << order )) KiB up are returned)"
+    fi
+    echo "Host available:  $(gib "$(host_available_kb)")"
+}
+
+cmd_apply() {
+    vm_pid >/dev/null || die "muvm is not running"
+    if set_order; then
+        echo "page_reporting_order set to $ORDER."
+    else
+        die "could not set page_reporting_order (is the VM fully started?)"
+    fi
+}
+
+cmd_trim() {
+    local pid before after
+    pid="$(vm_pid)" || die "muvm is not running"
+    before="$(host_vm_kb "$pid")"
+    echo "VM on host before: $(gib "$before")"
+    trim_guest
+    echo "Dropped guest caches, waiting 30 s for memory to be returned..."
+    sleep 30
+    vm_alive "$pid" || die "muvm stopped in the meantime"
+    after="$(host_vm_kb "$pid")"
+    echo "VM on host after:  $(gib "$after") (freed $(gib $(( before - after ))))"
+}
+
+cmd_daemon() {
+    local pid="" last_pid="" applied=0 attempts=0 last_trim=0 now avail cache before after
+    log "started (order=$ORDER, trim=$TRIM, min_available=${MIN_AVAILABLE_MB} MiB, min_cache=${MIN_CACHE_MB} MiB)"
+
+    while true; do
+        pid="$(vm_pid)" || pid=""
+
+        if [ -z "$pid" ]; then
+            [ -n "$last_pid" ] && log "muvm stopped"
+            last_pid=""
+        else
+            if [ "$pid" != "$last_pid" ]; then
+                log "muvm started (PID $pid)"
+                last_pid="$pid"; applied=0; attempts=0
+            fi
+
+            # Set the reporting order once per VM. Right after start the guest
+            # may not answer yet, so retry for about a minute.
+            if [ "$applied" -eq 0 ] && vm_alive "$pid"; then
+                if set_order; then
+                    log "page_reporting_order set to $ORDER"
+                    applied=1
+                elif [ $(( attempts += 1 )) -ge 6 ]; then
+                    log "could not set page_reporting_order, giving up for this VM"
+                    applied=1
+                fi
+            fi
+
+            # Drop guest caches when the host runs low on memory, but only if
+            # the guest actually holds enough cache for it to be worth it.
+            # Either way, wait COOLDOWN seconds before looking again.
+            now="$(date +%s)"
+            avail="$(host_available_kb)"
+            if [ "$TRIM" -eq 1 ] && [ "${avail:-0}" -lt $(( MIN_AVAILABLE_MB * 1024 )) ] \
+               && [ $(( now - last_trim )) -ge "$COOLDOWN" ] && vm_alive "$pid"; then
+                last_trim="$now"
+                cache="$(guest_cache_kb)"
+                if ! is_number "${cache:-}"; then
+                    log "host memory low, but could not read the guest cache size, not trimming"
+                elif [ "$cache" -lt $(( MIN_CACHE_MB * 1024 )) ]; then
+                    log "host memory low ($(gib "$avail") available), but guest cache is only $(gib "${cache:-0}"), not trimming"
+                else
+                    before="$(host_vm_kb "$pid")"
+                    log "host memory low ($(gib "$avail") available), dropping $(gib "$cache") of guest cache"
+                    trim_guest
+                    sleep 30
+                    if vm_alive "$pid"; then
+                        after="$(host_vm_kb "$pid")"
+                        log "VM on host: $(gib "$before") -> $(gib "$after")"
+                    fi
+                fi
+            fi
+        fi
+
+        sleep "$INTERVAL"
+    done
+}
+
+usage() {
+    cat <<EOF
+Usage: muvm-memtrim [COMMAND]
+
+Commands:
+  status   Show how much memory the VM takes on the host and how much
+           the guest actually uses (default)
+  apply    Set the guest's page_reporting_order to $ORDER now
+  trim     Drop the guest's file cache now and show how much was freed
+  daemon   Run in the background: apply the setting to every new VM and
+           trim automatically when the host runs low on memory
+  help     Show this help
+
+Settings: $CONFIG
+EOF
+}
+
+case "${1:-status}" in
+    status) cmd_status ;;
+    apply)  cmd_apply ;;
+    trim)   cmd_trim ;;
+    daemon) cmd_daemon ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac
