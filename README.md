@@ -74,9 +74,9 @@ Edit `~/.config/muvm-memtrim.conf`, then run `systemctl --user restart muvm-memt
 - **It only talks to a VM that's already running.** Before each command it checks that the VM is there, because calling muvm without a running VM would start a new one. There is a tiny window in which the VM could stop right after that check; in that case muvm briefly starts a new VM, runs one harmless command and exits.
 - **Settings don't survive the VM.** When muvm restarts, the guest starts with the kernel default again. The background service notices that and applies the setting again.
 
-## **AI disclosure:** 
+## **AI disclosure** 
 
-This tool was written with the help of an AI assistant (Claude by Anthropic).#
+This tool was written with the help of an AI assistant (Claude by Anthropic).
 
 ## License
 
