@@ -39,10 +39,17 @@ die() { printf 'muvm-memtrim: %s\n' "$*" >&2; exit 1; }
 
 is_number() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
+# Read a number for the given key from "key value" lines on stdin. Prints
+# nothing if the value is not a plain number. The guest's answers must go
+# through this: bash can run commands hidden in text used inside $(( )).
+number_field() { awk -v key="$1" '$1 == key { if ($2 ~ /^[0-9]+$/) print $2; exit }'; }
+
 for setting in ORDER TRIM MIN_AVAILABLE_MB MIN_CACHE_MB COOLDOWN INTERVAL GUEST_TIMEOUT; do
     is_number "${!setting}" || die "$setting must be a whole number, got '${!setting}'"
+    printf -v "$setting" '%d' "$(( 10#${!setting} ))"   # "010" means 10, not octal 8
 done
 [ "$ORDER" -le 10 ] || die "ORDER must be between 0 and 10, got $ORDER"
+[ "$INTERVAL" -ge 1 ] || die "INTERVAL must be at least 1"
 
 MUVM="$(command -v muvm)" || die "muvm not found in PATH"
 
@@ -58,7 +65,8 @@ gib() { awk -v kb="$1" 'BEGIN { printf "%.2f GiB", kb / 1048576 }'; }
 
 # PID of the running VM. Every "muvm ..." call starts a muvm process, but the
 # VM itself is always the oldest one (-o), so short-lived clients are ignored.
-vm_pid() { pgrep -o -f "^${MUVM}( |\$)"; }
+# Only processes of the current user count, not those of other users.
+vm_pid() { pgrep -o -U "$UID" -f "^${MUVM}( |\$)"; }
 
 # Is the VM with this PID still running?
 vm_alive() { [ -n "$1" ] && [ "$(vm_pid)" = "$1" ]; }
@@ -92,7 +100,7 @@ set_order() {
 }
 
 # Size of the guest's file cache in kB
-guest_cache_kb() { guest cat /proc/meminfo | awk '$1 == "Cached:" { print $2; exit }'; }
+guest_cache_kb() { guest cat /proc/meminfo | number_field Cached:; }
 
 # Drop the guest's file cache and compact its memory
 trim_guest() {
@@ -110,10 +118,10 @@ cmd_status() {
     rss="$(kb_field VmRSS "/proc/$pid/status")"
     swap="$(kb_field VmSwap "/proc/$pid/status")"
     info="$(guest sh -c "cat /proc/meminfo; echo ORDER: \$(cat $ORDER_FILE)")"
-    total="$(printf '%s\n' "$info" | awk '$1 == "MemTotal:" { print $2 }')"
-    free="$(printf '%s\n' "$info" | awk '$1 == "MemFree:" { print $2 }')"
-    cached="$(printf '%s\n' "$info" | awk '$1 == "Cached:" { print $2 }')"
-    order="$(printf '%s\n' "$info" | awk '$1 == "ORDER:" { print $2 }')"
+    total="$(printf '%s\n' "$info" | number_field MemTotal:)"
+    free="$(printf '%s\n' "$info" | number_field MemFree:)"
+    cached="$(printf '%s\n' "$info" | number_field Cached:)"
+    order="$(printf '%s\n' "$info" | number_field ORDER:)"
 
     echo "VM process:      PID $pid"
     echo "VM on host:      $(gib $(( ${rss:-0} + ${swap:-0} ))) (RAM $(gib "${rss:-0}"), swap $(gib "${swap:-0}"))"
