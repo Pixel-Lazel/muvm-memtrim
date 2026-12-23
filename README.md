@@ -3,8 +3,6 @@
 A small helper for [Asahi Linux](https://asahilinux.org) that makes the [muvm](https://github.com/AsahiLinux/muvm) VM give unused memory back to the host.
 
 > **Note:** This is an unofficial personal project. It is not affiliated with or endorsed by the Asahi Linux project, so please don't report problems with it there.
->
-> **AI disclosure:** This tool was written with the help of an AI assistant (Claude by Anthropic). I reviewed it and take responsibility for it.
 
 ## The problem
 
@@ -75,6 +73,9 @@ Edit `~/.config/muvm-memtrim.conf`, then run `systemctl --user restart muvm-memt
 - **Dropping the cache has a cost.** Afterwards, the guest has to read files from disk again, so things may be slightly slower for a moment.
 - **It only talks to a VM that's already running.** Before each command it checks that the VM is there, because calling muvm without a running VM would start a new one. There is a tiny window in which the VM could stop right after that check; in that case muvm briefly starts a new VM, runs one harmless command and exits.
 - **Settings don't survive the VM.** When muvm restarts, the guest starts with the kernel default again. The background service notices that and applies the setting again.
+
+##
+> **AI disclosure:** This tool was written with the help of an AI assistant (Claude by Anthropic). I reviewed it and take responsibility for it.
 
 ## License
 
